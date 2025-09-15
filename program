@@ -1,0 +1,577 @@
+"""
+Hybrid Budget Manager (single-file)
+Features:
+- SQLite storage
+- User registration & login (hashed passwords)
+- GUI (Tkinter) with login screen and Notebook tabs:
+    - Dashboard / Summary
+    - Monthly Report (matplotlib charts)
+    - SMS Parser (simulate SMS parsing)
+    - Event-based budgeting (create events & add expenses)
+- CLI mode (use --cli to run CLI-only)
+
+Run:
+    python budget_manager_hybrid.py        # launches GUI
+    python budget_manager_hybrid.py --cli # runs CLI
+
+Dependencies: Python 3.8+, matplotlib
+"""
+
+import sqlite3
+import hashlib
+import getpass
+import argparse
+import datetime
+import re
+import sys
+import os
+from collections import defaultdict
+
+# GUI imports
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, simpledialog
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+except Exception as e:
+    # GUI will not be available in some minimal environments
+    tk = None
+
+DB_FILE = os.path.join(os.path.dirname(__file__), 'budget_manager.db')
+
+# ---------------------- Database helpers ----------------------
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db_connection()
+    c = conn.cursor()
+    # users
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    ''')
+    # events (budget events)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            budget_amount REAL NOT NULL,
+            start_date TEXT,
+            end_date TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )
+    ''')
+    # transactions
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            event_id INTEGER,
+            amount REAL NOT NULL,
+            category TEXT,
+            description TEXT,
+            date TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            FOREIGN KEY(event_id) REFERENCES events(id)
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+# ---------------------- Auth helpers ----------------------
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+def register_user(username: str, password: str) -> bool:
+    conn = get_db_connection()
+    c = conn.cursor()
+    try:
+        c.execute('INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)',
+                  (username, hash_password(password), datetime.datetime.utcnow().isoformat()))
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+    finally:
+        conn.close()
+
+def verify_user(username: str, password: str):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('SELECT id, password_hash FROM users WHERE username=?', (username,))
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        return None
+    if hash_password(password) == row['password_hash']:
+        return row['id']
+    return None
+
+# ---------------------- Budget logic ----------------------
+
+def create_event(user_id, title, budget_amount, start_date=None, end_date=None):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('INSERT INTO events (user_id, title, budget_amount, start_date, end_date, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+              (user_id, title, budget_amount, start_date, end_date, datetime.datetime.utcnow().isoformat()))
+    conn.commit()
+    conn.close()
+
+def list_events(user_id):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('SELECT * FROM events WHERE user_id=? ORDER BY id', (user_id,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+def add_transaction(user_id, amount, category=None, description=None, event_id=None, date=None):
+    if date is None:
+        date = datetime.date.today().isoformat()
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('INSERT INTO transactions (user_id, event_id, amount, category, description, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (user_id, event_id, amount, category, description, date, datetime.datetime.utcnow().isoformat()))
+    conn.commit()
+    conn.close()
+
+def get_transactions(user_id, start_date=None, end_date=None):
+    conn = get_db_connection()
+    c = conn.cursor()
+    q = 'SELECT * FROM transactions WHERE user_id=?'
+    params = [user_id]
+    if start_date:
+        q += ' AND date >= ?'
+        params.append(start_date)
+    if end_date:
+        q += ' AND date <= ?'
+        params.append(end_date)
+    q += ' ORDER BY date'
+    c.execute(q, params)
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+# ---------------------- SMS parsing (simulated) ----------------------
+SMS_SAMPLE_PATTERNS = [
+    # simple bank debit/credit patterns
+    r"(?P<bank>[A-Za-z ]+)\s+(?:debited|withdrawn|spent)\s+INR?\s*(?P<amount>[0-9,]+\.?[0-9]*)",
+    r"(?P<bank>[A-Za-z ]+)\s+(?:credited|deposited)\s+INR?\s*(?P<amount>[0-9,]+\.?[0-9]*)",
+    r"spent\s+INR?\s*(?P<amount>[0-9,]+\.?[0-9]*)\s+at\s+(?P<merchant>[A-Za-z0-9 &-]+)",
+]
+
+def parse_sms_text(sms_text: str):
+    found = []
+    for pattern in SMS_SAMPLE_PATTERNS:
+        for m in re.finditer(pattern, sms_text, flags=re.IGNORECASE):
+            d = m.groupdict()
+            # normalize amount
+            amt = d.get('amount')
+            if amt:
+                amt = float(amt.replace(',', ''))
+            found.append({**d, 'amount': amt, 'raw': m.group(0)})
+    return found
+
+# ---------------------- Reports ----------------------
+
+def monthly_summary(user_id, year, month):
+    start = datetime.date(year, month, 1)
+    if month == 12:
+        end = datetime.date(year+1, 1, 1) - datetime.timedelta(days=1)
+    else:
+        end = datetime.date(year, month+1, 1) - datetime.timedelta(days=1)
+    rows = get_transactions(user_id, start.isoformat(), end.isoformat())
+    total = 0.0
+    by_category = defaultdict(float)
+    for r in rows:
+        total += r['amount']
+        cat = r['category'] or 'Uncategorized'
+        by_category[cat] += r['amount']
+    return {
+        'start': start.isoformat(),
+        'end': end.isoformat(),
+        'total': total,
+        'by_category': dict(by_category),
+        'transactions': [dict(x) for x in rows]
+    }
+
+# ---------------------- CLI ----------------------
+
+def cli_register():
+    print('\n--- Register ---')
+    username = input('username: ').strip()
+    password = getpass.getpass('password: ')
+    ok = register_user(username, password)
+    if ok:
+        print('Registered successfully! You can login now.')
+    else:
+        print('Username already exists.')
+
+
+def cli_login():
+    print('\n--- Login ---')
+    username = input('username: ').strip()
+    password = getpass.getpass('password: ')
+    user_id = verify_user(username, password)
+    if user_id:
+        print('Login successful!')
+        return user_id, username
+    print('Invalid credentials')
+    return None, None
+
+
+def cli_main_loop(user_id, username):
+    while True:
+        print('\n--- Budget CLI (user: {}) ---'.format(username))
+        print('1) List events')
+        print('2) Create event (budget)')
+        print('3) Add transaction')
+        print('4) Monthly summary')
+        print('5) Parse SMS (simulate)')
+        print('6) Logout')
+        choice = input('Choose: ').strip()
+        if choice == '1':
+            evs = list_events(user_id)
+            if not evs:
+                print('No events.')
+            else:
+                for e in evs:
+                    print(f"{e['id']}: {e['title']} - Budget {e['budget_amount']} ({e['start_date']} to {e['end_date']})")
+        elif choice == '2':
+            title = input('Title: ')
+            amt = float(input('Budget amount: '))
+            start = input('Start date (YYYY-MM-DD) or blank: ').strip() or None
+            end = input('End date (YYYY-MM-DD) or blank: ').strip() or None
+            create_event(user_id, title, amt, start, end)
+            print('Event created.')
+        elif choice == '3':
+            amt = float(input('Amount: '))
+            cat = input('Category: ').strip() or None
+            desc = input('Description: ').strip() or None
+            ev_id = input('Event ID (or blank): ').strip() or None
+            if ev_id:
+                ev_id = int(ev_id)
+            add_transaction(user_id, amt, cat, desc, ev_id)
+            print('Transaction added.')
+        elif choice == '4':
+            y = int(input('Year (YYYY): '))
+            m = int(input('Month (1-12): '))
+            rep = monthly_summary(user_id, y, m)
+            print('Summary for', rep['start'], 'to', rep['end'])
+            print('Total:', rep['total'])
+            print('By category:')
+            for k, v in rep['by_category'].items():
+                print('  ', k, v)
+            print('Transactions:')
+            for t in rep['transactions']:
+                print('  ', t['date'], t['amount'], t['category'], t['description'])
+        elif choice == '5':
+            sms = input('Paste SMS text: ')
+            found = parse_sms_text(sms)
+            if not found:
+                print('No recognizable payments found.')
+            else:
+                for f in found:
+                    print(f)
+                    # quick add transaction
+                    if f.get('amount'):
+                        yn = input(f"Add transaction of amount {f['amount']}? (y/n): ")
+                        if yn.lower().startswith('y'):
+                            add_transaction(user_id, float(f['amount']), category=f.get('merchant') or f.get('bank'), description=f.get('raw'))
+                            print('Added.')
+        elif choice == '6':
+            print('Logging out...')
+            break
+        else:
+            print('Invalid choice')
+
+def run_cli_mode():
+    print('Budget Manager CLI')
+    while True:
+        print('\n1) Register')
+        print('2) Login')
+        print('3) Exit')
+        c = input('Choose: ').strip()
+        if c == '1':
+            cli_register()
+        elif c == '2':
+            user_id, username = cli_login()
+            if user_id:
+                cli_main_loop(user_id, username)
+        elif c == '3':
+            print('Bye')
+            break
+        else:
+            print('Invalid')
+
+# ---------------------- GUI ----------------------
+
+class BudgetApp(tk.Tk if tk else object):
+    def __init__(self):
+        if not tk:
+            raise RuntimeError('Tkinter not available in this environment')
+        super().__init__()
+        self.title('Hybrid Budget Manager')
+        self.geometry('900x600')
+        self.user_id = None
+        self.username = None
+        self._build_login_screen()
+
+    def _build_login_screen(self):
+        for w in self.winfo_children():
+            w.destroy()
+        frame = ttk.Frame(self, padding=20)
+        frame.pack(expand=True)
+        ttk.Label(frame, text='Budget Manager - Login', font=('TkDefaultFont', 16)).grid(row=0, column=0, columnspan=2, pady=10)
+        ttk.Label(frame, text='Username:').grid(row=1, column=0, sticky='e')
+        user_entry = ttk.Entry(frame)
+        user_entry.grid(row=1, column=1)
+        ttk.Label(frame, text='Password:').grid(row=2, column=0, sticky='e')
+        pass_entry = ttk.Entry(frame, show='*')
+        pass_entry.grid(row=2, column=1)
+
+        def do_login():
+            username = user_entry.get().strip()
+            password = pass_entry.get()
+            uid = verify_user(username, password)
+            if uid:
+                self.user_id = uid
+                self.username = username
+                self._build_main_ui()
+            else:
+                messagebox.showerror('Login failed', 'Invalid credentials')
+
+        def do_register():
+            username = user_entry.get().strip()
+            password = pass_entry.get()
+            if not username or not password:
+                messagebox.showwarning('Input required', 'Enter username & password')
+                return
+            ok = register_user(username, password)
+            if ok:
+                messagebox.showinfo('Registered', 'Registration successful. You can login now.')
+            else:
+                messagebox.showerror('Error', 'Username already exists')
+
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=3, column=0, columnspan=2, pady=10)
+        ttk.Button(btn_frame, text='Login', command=do_login).grid(row=0, column=0, padx=5)
+        ttk.Button(btn_frame, text='Register', command=do_register).grid(row=0, column=1, padx=5)
+
+    def _build_main_ui(self):
+        for w in self.winfo_children():
+            w.destroy()
+        # header
+        header = ttk.Frame(self, padding=10)
+        header.pack(fill='x')
+        ttk.Label(header, text=f'Logged in as {self.username}', font=('TkDefaultFont', 12)).pack(side='left')
+        ttk.Button(header, text='Logout', command=self._logout).pack(side='right')
+
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill='both', expand=True, padx=10, pady=10)
+
+        # Summary tab
+        tab_summary = ttk.Frame(notebook)
+        notebook.add(tab_summary, text='Summary')
+        self._populate_summary_tab(tab_summary)
+
+        # Monthly report
+        tab_report = ttk.Frame(notebook)
+        notebook.add(tab_report, text='Monthly Report')
+        self._populate_report_tab(tab_report)
+
+        # SMS Parser
+        tab_sms = ttk.Frame(notebook)
+        notebook.add(tab_sms, text='SMS Parser')
+        self._populate_sms_tab(tab_sms)
+
+        # Events tab
+        tab_events = ttk.Frame(notebook)
+        notebook.add(tab_events, text='Events')
+        self._populate_events_tab(tab_events)
+
+    def _logout(self):
+        self.user_id = None
+        self.username = None
+        self._build_login_screen()
+
+    # ----- Summary Tab -----
+    def _populate_summary_tab(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+        top = ttk.Frame(frame, padding=10)
+        top.pack(fill='x')
+        ttk.Button(top, text='Refresh', command=lambda: self._populate_summary_tab(frame)).pack(side='right')
+        # show totals
+        tx = get_transactions(self.user_id)
+        total = sum([t['amount'] for t in tx])
+        ttk.Label(frame, text=f'Total transactions amount: {total}', font=('TkDefaultFont', 12)).pack(pady=5)
+        # show last 10 transactions
+        cols = ('date', 'amount', 'category', 'description')
+        tree = ttk.Treeview(frame, columns=cols, show='headings', height=10)
+        for c in cols:
+            tree.heading(c, text=c.title())
+            tree.column(c, stretch=True)
+        for t in tx[-10:][::-1]:
+            tree.insert('', 'end', values=(t['date'], t['amount'], t['category'] or '', t['description'] or ''))
+        tree.pack(fill='both', expand=True, padx=10, pady=10)
+
+    # ----- Report Tab -----
+    def _populate_report_tab(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+        controls = ttk.Frame(frame)
+        controls.pack(fill='x', pady=5)
+        year_var = tk.IntVar(value=datetime.date.today().year)
+        month_var = tk.IntVar(value=datetime.date.today().month)
+        ttk.Label(controls, text='Year:').pack(side='left')
+        ttk.Entry(controls, width=6, textvariable=year_var).pack(side='left', padx=5)
+        ttk.Label(controls, text='Month:').pack(side='left')
+        ttk.Entry(controls, width=4, textvariable=month_var).pack(side='left', padx=5)
+        def draw():
+            y = year_var.get()
+            m = month_var.get()
+            rep = monthly_summary(self.user_id, y, m)
+            self._draw_monthly_charts(frame, rep)
+        ttk.Button(controls, text='Generate', command=draw).pack(side='left', padx=10)
+        # placeholder
+        canvas_holder = ttk.Frame(frame)
+        canvas_holder.pack(fill='both', expand=True)
+
+    def _draw_monthly_charts(self, frame, rep):
+        # clear any existing canvases
+        for w in frame.winfo_children():
+            if isinstance(w, ttk.Frame):
+                # leave controls as-is
+                pass
+        # create figure
+        fig = Figure(figsize=(6,4))
+        ax1 = fig.add_subplot(121)
+        ax2 = fig.add_subplot(122)
+        categories = rep['by_category']
+        cats = list(categories.keys()) or ['NoData']
+        vals = list(categories.values()) or [0]
+        # bar chart
+        ax1.bar(cats, vals)
+        ax1.set_title('Spending by Category')
+        ax1.set_xticklabels(cats, rotation=45, ha='right')
+        # pie chart
+        ax2.pie(vals, labels=cats, autopct='%1.1f%%')
+        ax2.set_title('Category Share')
+        # attach to Tk
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.draw()
+        # remove previous canvases in frame children after the controls
+        for child in frame.winfo_children()[1:]:
+            child.destroy()
+        canvas.get_tk_widget().pack(fill='both', expand=True)
+
+    # ----- SMS Tab -----
+    def _populate_sms_tab(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+        lbl = ttk.Label(frame, text='Paste SMS text below and click Parse')
+        lbl.pack(pady=5)
+        txt = tk.Text(frame, height=6)
+        txt.pack(fill='x', padx=10)
+        def do_parse():
+            content = txt.get('1.0', 'end').strip()
+            found = parse_sms_text(content)
+            out = tk.Toplevel(self)
+            out.title('Parse Results')
+            tree = ttk.Treeview(out, columns=('amount','bank','merchant','raw'), show='headings')
+            for c in ('amount','bank','merchant','raw'):
+                tree.heading(c, text=c.title())
+            tree.pack(fill='both', expand=True)
+            for f in found:
+                tree.insert('', 'end', values=(f.get('amount'), f.get('bank') or '', f.get('merchant') or '', f.get('raw')))
+            def add_selected():
+                sel = tree.selection()
+                if not sel:
+                    messagebox.showwarning('Select', 'Select a parsed row')
+                    return
+                vals = tree.item(sel[0])['values']
+                amt = vals[0]
+                desc = vals[3]
+                add_transaction(self.user_id, float(amt), category=vals[2] or vals[1], description=desc)
+                messagebox.showinfo('Added', 'Transaction added')
+                out.destroy()
+            ttk.Button(out, text='Add Selected as Transaction', command=add_selected).pack(pady=5)
+        ttk.Button(frame, text='Parse SMS', command=do_parse).pack(pady=5)
+
+    # ----- Events Tab -----
+    def _populate_events_tab(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+        top = ttk.Frame(frame)
+        top.pack(fill='x', pady=5)
+        ttk.Button(top, text='Refresh', command=lambda: self._populate_events_tab(frame)).pack(side='right')
+        create_btn = ttk.Button(top, text='Create Event', command=self._create_event_dialog)
+        create_btn.pack(side='left')
+        cols = ('id','title','budget','start','end')
+        tree = ttk.Treeview(frame, columns=cols, show='headings', height=12)
+        for c in cols:
+            tree.heading(c, text=c.title())
+        for e in list_events(self.user_id):
+            tree.insert('', 'end', values=(e['id'], e['title'], e['budget_amount'], e['start_date'] or '', e['end_date'] or ''))
+        tree.pack(fill='both', expand=True, padx=10, pady=10)
+
+    def _create_event_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title('Create Event')
+        ttk.Label(dlg, text='Title').pack(padx=10, pady=5)
+        t = ttk.Entry(dlg)
+        t.pack(padx=10)
+        ttk.Label(dlg, text='Budget amount').pack(padx=10, pady=5)
+        b = ttk.Entry(dlg)
+        b.pack(padx=10)
+        ttk.Label(dlg, text='Start date (YYYY-MM-DD)').pack(padx=10, pady=5)
+        s = ttk.Entry(dlg)
+        s.pack(padx=10)
+        ttk.Label(dlg, text='End date (YYYY-MM-DD)').pack(padx=10, pady=5)
+        e = ttk.Entry(dlg)
+        e.pack(padx=10)
+        def create():
+            title = t.get().strip()
+            try:
+                amt = float(b.get())
+            except:
+                messagebox.showerror('Error', 'Invalid budget amount')
+                return
+            start = s.get().strip() or None
+            end = e.get().strip() or None
+            create_event(self.user_id, title, amt, start, end)
+            messagebox.showinfo('OK', 'Event created')
+            dlg.destroy()
+            self._populate_events_tab(self.nametowidget(self.winfo_children()[1]))
+        ttk.Button(dlg, text='Create', command=create).pack(pady=10)
+
+# ---------------------- Entry ----------------------
+
+def main():
+    init_db()
+    parser = argparse.ArgumentParser(description='Hybrid Budget Manager')
+    parser.add_argument('--cli', action='store_true', help='Run CLI mode')
+    args = parser.parse_args()
+    if args.cli:
+        run_cli_mode()
+        return
+    # default: launch GUI
+    if not tk:
+        print('Tkinter or GUI dependencies are not available. Run with --cli')
+        return
+    app = BudgetApp()
+    app.mainloop()
+
+if __name__ == '__main__':
+    main()
